@@ -1,0 +1,15 @@
+*.pth
+*.safetensors
+__pycache__
+/exps
+/runs
+/data
+/.gradio
+/.idea
+/temp
+/.env
+*.log
+/cog_im_files
+/.cog
+/output.png
+/results
