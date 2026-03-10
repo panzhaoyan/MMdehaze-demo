@@ -1,0 +1,21 @@
+# 图像提示词生成工具依赖
+
+# ModelScope
+modelscope
+
+# Transformers (需要较新版本支持 Qwen3-VL)
+transformers>=4.40.0
+
+# Accelerate (用于模型分布式加载)
+accelerate
+
+# PyTorch
+torch>=2.0.0
+torchvision
+
+# 图像处理
+Pillow
+
+# 其他
+tqdm
+

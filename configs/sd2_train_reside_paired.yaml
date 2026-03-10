@@ -1,0 +1,63 @@
+output_dir: /data/wyn/new_learning/experiments/hypir_reside_paired
+
+data_config:
+  train:
+    batch_size: 6
+    dataloader_num_workers: 4
+    dataset:
+      target: HYPIR.dataset.paired_dehaze.PairedDehazeDataset
+      params:
+        file_meta:
+          file_list: /data/wyn/new_learning/hypir_reside.parquet
+          image_path_prefix: ""
+          image_path_key: image_path
+          prompt_key: prompt
+        file_backend_cfg:
+          target: HYPIR.dataset.file_backend.HardDiskBackend
+        lq_dir: /data/wyn/new_learning/RESIDE-hazy
+        hq_dir: /data/wyn/new_learning/RESIDE-clear-sr/result
+        out_size: 512
+        crop_type: center
+        use_hflip: true
+        use_rot: false
+        p_empty_prompt: 0.0
+
+    batch_transform:
+      target: HYPIR.dataset.batch_transform.PairedBatchTransform
+      params:
+        hq_key: hq
+        extra_keys: [txt]
+
+base_model_type: sd2
+base_model_path: /data/wyn/huggingface_cache/AI-ModelScope/stable-diffusion-2-1-base
+model_t: 200
+coeff_t: 200
+lora_rank: 256
+lora_modules: [to_k, to_q, to_v, to_out.0, conv, conv1, conv2, conv_shortcut, conv_out, proj_in, proj_out, ff.net.2, ff.net.0.proj]
+use_ema: true
+ema_decay: 0.999
+resume_ema: true
+
+lambda_gan: 0.5
+lambda_lpips: 5
+lambda_l2: 1
+lr_G: 1e-5
+lr_D: 1e-5
+optimizer_type: adam
+opt_kwargs:
+  betas: [0.9, 0.999]
+
+mixed_precision: bf16
+seed: 231
+max_train_steps: 30000
+gradient_accumulation_steps: 1
+gradient_checkpointing: true
+max_grad_norm: 1.0
+logging_dir: logs
+report_to: tensorboard
+checkpointing_steps: 500
+checkpoints_total_limit: 2
+resume_from_checkpoint: ~
+log_image_steps: 100
+log_grad_steps: 100
+log_grad_modules: [conv_out]

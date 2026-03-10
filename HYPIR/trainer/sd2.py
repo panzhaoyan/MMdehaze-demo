@@ -81,7 +81,10 @@ class SD2Trainer(BaseTrainer):
         self.accelerator.register_load_state_pre_hook(load_model_hook)
 
     def forward_generator(self):
-        z_in = self.batch_inputs.z_lq * self.vae.config.scaling_factor
+        # LQ encode到latent空间
+        z_lq = self.vae.encode(self.batch_inputs.lq.to(self.weight_dtype)).latent_dist.sample()
+        
+        z_in = z_lq * self.vae.config.scaling_factor
         eps = self.G(
             z_in,
             self.batch_inputs.timesteps,

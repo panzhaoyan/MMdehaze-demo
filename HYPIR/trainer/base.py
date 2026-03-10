@@ -279,9 +279,22 @@ class BaseTrainer:
             self.unwrap_model(self.D).eval().requires_grad_(False)
             x = self.forward_generator()
             self.G_pred = x
-            loss_l2 = F.mse_loss(x, self.batch_inputs.gt, reduction="mean") * self.config.lambda_l2
-            loss_lpips = self.net_lpips(x, self.batch_inputs.gt).mean() * self.config.lambda_lpips
-            loss_disc = self.D(x, for_G=True).mean() * self.config.lambda_gan
+            print(f"DEBUG: x.shape = {x.shape}, self.batch_inputs.gt.shape = {self.batch_inputs.gt.shape}")
+            
+            # 将GT下采样4倍到512x512用于loss计算
+            gt_for_loss = torch.nn.functional.interpolate(
+                self.batch_inputs.gt, 
+                size=x.shape[2:], 
+                mode='bilinear', 
+                align_corners=False
+            )
+            
+            loss_l2 = F.mse_loss(x, gt_for_loss, reduction="mean") * self.config.lambda_l2
+            loss_lpips = self.net_lpips(x, gt_for_loss).mean() * self.config.lambda_lpips
+            
+            # 判别器使用512x512的输出
+            print(f"DEBUG: x.shape = {x.shape}, gt_for_loss.shape = {gt_for_loss.shape}")
+            loss_disc = self.D(x, for_G=True, verbose=True).mean() * self.config.lambda_gan
             loss_G = loss_l2 + loss_lpips + loss_disc
             self.accelerator.backward(loss_G)
             if self.accelerator.sync_gradients:
@@ -297,9 +310,18 @@ class BaseTrainer:
         with torch.no_grad():
             x = self.forward_generator()
         self.G_pred = x
+        
+        # 将GT下采样4倍到512x512用于判别器
+        gt_for_disc = torch.nn.functional.interpolate(
+            gt, 
+            size=x.shape[2:], 
+            mode='bilinear', 
+            align_corners=False
+        )
+        
         with self.accelerator.accumulate(self.D):
             self.unwrap_model(self.D).train().requires_grad_(True)
-            loss_D_real, real_logits = self.D(gt, for_real=True, return_logits=True)
+            loss_D_real, real_logits = self.D(gt_for_disc, for_real=True, return_logits=True)
             loss_D_fake, fake_logits = self.D(x, for_real=False, return_logits=True)
             loss_D = loss_D_real.mean() + loss_D_fake.mean()
             self.accelerator.backward(loss_D)
@@ -366,10 +388,17 @@ class BaseTrainer:
 
     def log_images(self):
         N = 4
+        # 将输出上采样4倍用于日志显示
+        G_upsampled = torch.nn.functional.interpolate(
+            self.G_pred, 
+            size=self.batch_inputs.gt.shape[2:], 
+            mode='bilinear', 
+            align_corners=False
+        )
         image_logs = dict(
             lq=(self.batch_inputs.lq[:N] + 1) / 2,
             gt=(self.batch_inputs.gt[:N] + 1) / 2,
-            G=(self.G_pred[:N] + 1) / 2,
+            G=(G_upsampled[:N] + 1) / 2,
             prompt=(log_txt_as_img((256, 256), self.batch_inputs.prompt[:N]) + 1) / 2,
         )
         if self.config.use_ema:
@@ -377,7 +406,13 @@ class BaseTrainer:
             self.ema_handler.activate_ema_weights()
             with torch.no_grad():
                 ema_x = self.forward_generator()
-                image_logs["G_ema"] = (ema_x[:N] + 1) / 2
+                ema_x_upsampled = torch.nn.functional.interpolate(
+                    ema_x, 
+                    size=self.batch_inputs.gt.shape[2:], 
+                    mode='bilinear', 
+                    align_corners=False
+                )
+                image_logs["G_ema"] = (ema_x_upsampled[:N] + 1) / 2
             self.ema_handler.deactivate_ema_weights()
 
         if not self.accelerator.is_main_process:
@@ -405,8 +440,17 @@ class BaseTrainer:
     def log_grads(self):
         self.unwrap_model(self.D).eval().requires_grad_(False)
         x = self.forward_generator()
-        loss_l2 = F.mse_loss(x, self.batch_inputs.gt, reduction="mean") * self.config.lambda_l2
-        loss_lpips = self.net_lpips(x, self.batch_inputs.gt).mean() * self.config.lambda_lpips
+        
+        # 将GT下采样4倍到512x512用于loss计算
+        gt_for_loss = torch.nn.functional.interpolate(
+            self.batch_inputs.gt, 
+            size=x.shape[2:], 
+            mode='bilinear', 
+            align_corners=False
+        )
+        
+        loss_l2 = F.mse_loss(x, gt_for_loss, reduction="mean") * self.config.lambda_l2
+        loss_lpips = self.net_lpips(x, gt_for_loss).mean() * self.config.lambda_lpips
         loss_disc = self.D(x, for_G=True).mean() * self.config.lambda_gan
         losses = [("l2", loss_l2), ("lpips", loss_lpips), ("disc", loss_disc)]
         grad_dict = {}

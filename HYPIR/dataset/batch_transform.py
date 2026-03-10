@@ -23,6 +23,36 @@ class IdentityBatchTransform(BatchTransform):
         return batch
 
 
+class PairedBatchTransform(BatchTransform):
+    """用于配对数据集的batch transform，直接传递hq和lq图像"""
+
+    def __init__(
+        self,
+        hq_key="hq",
+        extra_keys=None,
+    ):
+        super().__init__()
+        self.hq_key = hq_key
+        self.lq_key = "lq"
+        self.extra_keys = extra_keys if extra_keys is not None else []
+
+    def __call__(self, batch: Dict[str, torch.Tensor | List[str]]) -> Dict[str, torch.Tensor | List[str]]:
+        hq = batch[self.hq_key]
+        lq = batch[self.lq_key]
+
+        # 保持原样，直接返回 GT 和 LQ
+        result = {
+            "GT": hq,
+            "LQ": lq,
+        }
+        
+        for key in self.extra_keys:
+            if key in batch:
+                result[key] = batch[key]
+        
+        return result
+
+
 class RealESRGANBatchTransform(BatchTransform):
 
     def __init__(
