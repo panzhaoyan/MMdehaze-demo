@@ -2,6 +2,7 @@ import torch
 from torch import nn
 import open_clip
 from open_clip.factory import CLIP
+import os
 
 
 def _visual_forward(
@@ -34,9 +35,17 @@ class ImageOpenCLIPConvNext(nn.Module):
 
     def __init__(self, precision="fp32"):
         super().__init__()
+        local_weight_path = os.getenv(
+            "OPENCLIP_LOCAL_WEIGHT_PATH",
+            "/data1/zypan/MMdehaze/workdir/pretrain_model/clip/raw/open_clip_pytorch_model.bin",
+        )
+        pretrained = "laion2b_s34b_b82k_augreg_soup"
+        if os.path.isfile(local_weight_path):
+            pretrained = local_weight_path
+            print(f"Use local OpenCLIP weights: {local_weight_path}")
         self.model, _, _ = open_clip.create_model_and_transforms(
             "convnext_xxlarge",
-            pretrained="laion2b_s34b_b82k_augreg_soup",
+            pretrained=pretrained,
             precision=precision,
         )
 

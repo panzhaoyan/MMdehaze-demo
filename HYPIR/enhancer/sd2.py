@@ -4,6 +4,7 @@ from transformers import CLIPTextModel, CLIPTokenizer
 from peft import LoraConfig
 
 from HYPIR.enhancer.base import BaseEnhancer
+from HYPIR.model.unet_skip_plugins import attach_middle_plugin, attach_skip_lite_plugins
 
 
 class SD2Enhancer(BaseEnhancer):
@@ -20,6 +21,13 @@ class SD2Enhancer(BaseEnhancer):
     def init_generator(self):
         self.G: UNet2DConditionModel = UNet2DConditionModel.from_pretrained(
             self.base_model_path, subfolder="unet", torch_dtype=self.weight_dtype).to(self.device)
+
+        if getattr(self, "use_middle_plugin", False):
+            self.G = attach_middle_plugin(self.G, channels=1280)
+            self.G.middle_plugin.to(device=self.device, dtype=self.weight_dtype)
+        if getattr(self, "use_skip_lite", False):
+            self.G = attach_skip_lite_plugins(self.G, block_ids=getattr(self, "skip_lite_block_ids", [1, 2]))
+            self.G.skip_lite_plugins.to(device=self.device, dtype=self.weight_dtype)
         target_modules = self.lora_modules
         G_lora_cfg = LoraConfig(r=self.lora_rank, lora_alpha=self.lora_rank,
             init_lora_weights="gaussian", target_modules=target_modules)
@@ -28,8 +36,15 @@ class SD2Enhancer(BaseEnhancer):
         print(f"Load model weights from {self.weight_path}")
         state_dict = torch.load(self.weight_path, map_location="cpu", weights_only=False)
         self.G.load_state_dict(state_dict, strict=False)
+        if getattr(self, "use_middle_plugin", False):
+            self.G.middle_plugin.to(device=self.device, dtype=self.weight_dtype)
+        if getattr(self, "use_skip_lite", False):
+            self.G.skip_lite_plugins.to(device=self.device, dtype=self.weight_dtype)
         input_keys = set(state_dict.keys())
-        required_keys = set([k for k in self.G.state_dict().keys() if "lora" in k])
+        required_keys = set([
+            k for k, _ in self.G.named_parameters()
+            if "lora" in k or "skip_lite" in k or "middle_plugin" in k
+        ])
         missing = required_keys - input_keys
         unexpected = input_keys - required_keys
         assert required_keys == input_keys, f"Missing: {missing}, Unexpected: {unexpected}"

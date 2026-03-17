@@ -25,8 +25,15 @@ def parse_args():
                         help="Rank of the LoRA modules.")
     parser.add_argument("--lora_modules", type=str, required=True,
                         help="Comma-separated list of LoRA module names.")
-    parser.add_argument("--weight_path", type=str, required=True,
+    parser.add_argument("--weight_path", type=str,
+                        default="/data1/zypan/MMdehaze/workdir/outputdir/checkpoint-3000/state_dict.pth",
                         help="Path to the LoRA weight file.")
+    parser.add_argument("--use_middle_plugin", action="store_true",
+                        help="Enable middle_plugin_lite after the UNet mid_block during inference.")
+    parser.add_argument("--use_skip_lite", action="store_true",
+                        help="Enable skip_lite plugins on up_blocks[1] and up_blocks[2] during inference.")
+    parser.add_argument("--skip_lite_block_ids", type=int, nargs="+", default=[1, 2],
+                        help="UNet up block ids to attach skip_lite plugins to.")
     parser.add_argument("--patch_size", type=int, default=512,
                         help="Size of the patches to process.")
     parser.add_argument("--stride", type=int, default=256,
@@ -38,7 +45,7 @@ def parse_args():
                             "Method to scale the input images. "
                             "'factor' scales by a fixed factor, 'longest_side' scales by the longest side (to a fixed size)."
                         ))
-    parser.add_argument("--upscale", type=int, default=4,
+    parser.add_argument("--upscale", type=int, default=1,
                         help="Upscaling factor.")
     parser.add_argument("--target_longest_side", type=int, default=None,
                         help="Target longest side for scaling if 'scale_by' is set to 'longest_side'.")
@@ -55,6 +62,8 @@ def parse_args():
                         help="Fixed caption to use if 'captioner' is set to 'fixed'.")
     parser.add_argument("--output_dir", type=str, required=True,
                         help="Directory to save the results.")
+    parser.add_argument("--max_images", type=int, default=0,
+                        help="Maximum number of images to process. 0 means all images.")
     parser.add_argument("--seed", type=int, default=231,
                         help="Random seed.")
     parser.add_argument("--device", type=str, default="cuda",
@@ -109,6 +118,9 @@ if __name__ == "__main__":
             model_t=args.model_t,
             coeff_t=args.coeff_t,
             device=args.device,
+            use_middle_plugin=args.use_middle_plugin,
+            use_skip_lite=args.use_skip_lite,
+            skip_lite_block_ids=args.skip_lite_block_ids,
         )
         print("Start loading models")
         load_start = time()
@@ -129,6 +141,8 @@ if __name__ == "__main__":
                 full_path = Path(root) / file
                 images.append(full_path)
     images.sort(key=lambda x: str(x.relative_to(input_dir)))
+    if args.max_images > 0:
+        images = images[:args.max_images]
     print(f"Found {len(images)} images in {input_dir}.")
 
     if args.txt_dir is None:

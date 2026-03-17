@@ -80,14 +80,7 @@ class ImageConvNextDiscriminator(nn.Module):
         x = (x - self.image_mean[:, None, None]) / self.image_std[:, None, None]
 
         features = self.model.encode_image(x, return_pooled_feats=True)
-        if verbose:
-            for i, f in enumerate(features):
-                print(f"DEBUG: features[{i}].shape = {f.shape}")
-        
         features = self.decoder(features)
-        if verbose:
-            for i, f in enumerate(features):
-                print(f"{i}-th feature after decoder: {f.shape}")
 
         if not return_logits:
             return self.loss_fn(features, for_real=for_real, for_G=for_G)

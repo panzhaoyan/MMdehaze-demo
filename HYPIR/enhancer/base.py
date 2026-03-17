@@ -21,6 +21,9 @@ class BaseEnhancer:
         model_t,
         coeff_t,
         device,
+        use_middle_plugin=False,
+        use_skip_lite=False,
+        skip_lite_block_ids=None,
     ):
         self.base_model_path = base_model_path
         self.weight_path = weight_path
@@ -31,6 +34,9 @@ class BaseEnhancer:
 
         self.weight_dtype = torch.bfloat16
         self.device = device
+        self.use_middle_plugin = use_middle_plugin
+        self.use_skip_lite = use_skip_lite
+        self.skip_lite_block_ids = [1, 2] if skip_lite_block_ids is None else list(skip_lite_block_ids)
 
     def init_models(self):
         self.init_scheduler()
@@ -122,14 +128,17 @@ class BaseEnhancer:
             z_lq = self.vae.encode(lq.to(self.weight_dtype)).latent_dist.sample()
 
         # Generator forward
-        self.prepare_inputs(batch_size=bs, prompt=prompt)
-        z = make_tiled_fn(
-            fn=lambda z_lq_tile: self.forward_generator(z_lq_tile),
-            size=patch_size // vae_scale_factor,
-            stride=stride // vae_scale_factor,
-            progress=True,
-            desc="Generator Forward",
-        )(z_lq)
+        if getattr(self, "vae_only", False):
+            z = z_lq
+        else:
+            self.prepare_inputs(batch_size=bs, prompt=prompt)
+            z = make_tiled_fn(
+                fn=lambda z_lq_tile: self.forward_generator(z_lq_tile),
+                size=patch_size // vae_scale_factor,
+                stride=stride // vae_scale_factor,
+                progress=True,
+                desc="Generator Forward",
+            )(z_lq)
         with enable_tiled_vae(
             self.vae,
             is_decoder=True,

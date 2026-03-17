@@ -7,6 +7,7 @@ from diffusers import DDPMScheduler, UNet2DConditionModel
 from transformers import CLIPTextModel, CLIPTokenizer
 
 from HYPIR.trainer.base import BaseTrainer
+from HYPIR.model.unet_skip_plugins import attach_middle_plugin, attach_skip_lite_plugins
 
 
 logger = get_logger(__name__, log_level="INFO")
@@ -39,6 +40,20 @@ class SD2Trainer(BaseTrainer):
             self.config.base_model_path, subfolder="unet", torch_dtype=self.weight_dtype).to(self.device)
         self.G.eval().requires_grad_(False)
 
+        use_middle_plugin = getattr(self.config, "use_middle_plugin", False)
+        use_skip_lite = getattr(self.config, "use_skip_lite", False)
+
+        if getattr(self.config, "use_middle_plugin", False):
+            logger.info("Attach middle_plugin_lite to mid_block")
+            self.G = attach_middle_plugin(self.G, channels=1280)
+            self.G.middle_plugin.requires_grad_(True)
+
+        if use_skip_lite:
+            block_ids = getattr(self.config, "skip_lite_block_ids", [1, 2])
+            logger.info(f"Attach skip_lite plugins to up_blocks={block_ids}")
+            self.G = attach_skip_lite_plugins(self.G, block_ids=block_ids)
+            self.G.skip_lite_plugins.requires_grad_(True)
+
         if self.config.gradient_checkpointing:
             self.G.enable_gradient_checkpointing()
 
@@ -52,6 +67,14 @@ class SD2Trainer(BaseTrainer):
             target_modules=target_modules,
         )
         self.G.add_adapter(G_lora_cfg)
+
+        # PEFT freezes non-LoRA parameters when attaching adapters, so re-enable
+        # any trainable plugin modules after add_adapter().
+        if use_middle_plugin:
+            self.G.middle_plugin.requires_grad_(True)
+        if use_skip_lite:
+            self.G.skip_lite_plugins.requires_grad_(True)
+
         lora_params = list(filter(lambda p: p.requires_grad, self.G.parameters()))
         assert lora_params, "Failed to find lora parameters"
         for p in lora_params:

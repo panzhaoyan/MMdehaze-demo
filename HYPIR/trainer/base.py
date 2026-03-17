@@ -279,7 +279,6 @@ class BaseTrainer:
             self.unwrap_model(self.D).eval().requires_grad_(False)
             x = self.forward_generator()
             self.G_pred = x
-            print(f"DEBUG: x.shape = {x.shape}, self.batch_inputs.gt.shape = {self.batch_inputs.gt.shape}")
             
             # 将GT下采样4倍到512x512用于loss计算
             gt_for_loss = torch.nn.functional.interpolate(
@@ -293,8 +292,7 @@ class BaseTrainer:
             loss_lpips = self.net_lpips(x, gt_for_loss).mean() * self.config.lambda_lpips
             
             # 判别器使用512x512的输出
-            print(f"DEBUG: x.shape = {x.shape}, gt_for_loss.shape = {gt_for_loss.shape}")
-            loss_disc = self.D(x, for_G=True, verbose=True).mean() * self.config.lambda_gan
+            loss_disc = self.D(x, for_G=True).mean() * self.config.lambda_gan
             loss_G = loss_l2 + loss_lpips + loss_disc
             self.accelerator.backward(loss_G)
             if self.accelerator.sync_gradients:
@@ -379,7 +377,7 @@ class BaseTrainer:
                         self.log_images()
                     if self.global_step % self.config.log_grad_steps == 0 or self.global_step == 1:
                         self.log_grads()
-                    if self.global_step % self.config.checkpointing_steps == 0 or self.global_step == 1:
+                    if self.global_step % self.config.checkpointing_steps == 0:
                         self.save_checkpoint()
 
                 if self.global_step >= self.config.max_train_steps:

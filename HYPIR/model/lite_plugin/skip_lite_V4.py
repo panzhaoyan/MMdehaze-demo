@@ -1,0 +1,625 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class FixedDepthwisePrototype(nn.Module):
+    """
+    Fixed latent low-pass prototype implemented by depthwise local aggregation.
+    Used as a stable prior in latent skip space.
+    """
+    def __init__(self, channels: int, kernel_size: int = 5, sigma: float = 1.0):
+        super().__init__()
+        assert kernel_size % 2 == 1, "kernel_size must be odd"
+        self.channels = channels
+        self.padding = kernel_size // 2
+
+        ax = torch.arange(kernel_size).float() - kernel_size // 2
+        xx, yy = torch.meshgrid(ax, ax, indexing="ij")
+        kernel = torch.exp(-(xx ** 2 + yy ** 2) / (2 * sigma ** 2))
+        kernel = kernel / kernel.sum()
+
+        weight = kernel.view(1, 1, kernel_size, kernel_size).repeat(channels, 1, 1, 1)
+        self.register_buffer("weight", weight)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.conv2d(
+            x,
+            self.weight,
+            stride=1,
+            padding=self.padding,
+            groups=self.channels
+        )
+
+
+class FixedMapSmoother(nn.Module):
+    """
+    Lightweight spatial smoothing for routing / confidence maps.
+    """
+    def __init__(self, channels: int, kernel_size: int = 3):
+        super().__init__()
+        assert kernel_size % 2 == 1, "kernel_size must be odd"
+        self.channels = channels
+        self.padding = kernel_size // 2
+
+        kernel = torch.ones(1, 1, kernel_size, kernel_size) / (kernel_size * kernel_size)
+        weight = kernel.repeat(channels, 1, 1, 1)
+        self.register_buffer("weight", weight)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.conv2d(
+            x,
+            self.weight,
+            stride=1,
+            padding=self.padding,
+            groups=self.channels
+        )
+
+
+class DepthwiseSeparableConv(nn.Module):
+    def __init__(
+        self,
+        in_ch: int,
+        out_ch: int,
+        kernel_size: int = 3,
+        padding: int = 1,
+        bias: bool = True,
+    ):
+        super().__init__()
+        self.dw = nn.Conv2d(
+            in_ch,
+            in_ch,
+            kernel_size=kernel_size,
+            padding=padding,
+            groups=in_ch,
+            bias=bias,
+        )
+        self.pw = nn.Conv2d(in_ch, out_ch, kernel_size=1, bias=bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.pw(self.dw(x))
+
+
+class LearnableResidualPrototype(nn.Module):
+    """
+    Tiny learnable residual corrector on top of the fixed low-pass prior.
+    Zero initialization keeps warmup behavior stable.
+    """
+    def __init__(self, channels: int, kernel_size: int = 3, use_gn: bool = False):
+        super().__init__()
+        padding = kernel_size // 2
+
+        def norm_layer(ch: int):
+            if use_gn:
+                g = min(8, ch)
+                while ch % g != 0 and g > 1:
+                    g -= 1
+                return nn.GroupNorm(g, ch)
+            return nn.Identity()
+
+        bias_flag = not use_gn
+
+        self.block = nn.Sequential(
+            nn.Conv2d(
+                channels,
+                channels,
+                kernel_size=kernel_size,
+                padding=padding,
+                groups=channels,
+                bias=bias_flag,
+            ),
+            norm_layer(channels),
+            nn.SiLU(inplace=True),
+        )
+
+        nn.init.zeros_(self.block[0].weight)
+        if self.block[0].bias is not None:
+            nn.init.zeros_(self.block[0].bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.block(x)
+
+
+class StableLatentDecomposer(nn.Module):
+    """
+    Stable latent decomposition:
+    low = fixed low-pass prior + bounded residual correction
+    high = skip - low
+    """
+    def __init__(
+        self,
+        c_skip: int,
+        use_gn: bool = False,
+        small_kernel: int = 3,
+        small_sigma: float = 0.8,
+        large_kernel: int = 5,
+        large_sigma: float = 1.2,
+        adapt_kernel: int = 3,
+        beta_adapt_init: float = 0.08,
+    ):
+        super().__init__()
+
+        self.proto_fine = FixedDepthwisePrototype(
+            channels=c_skip,
+            kernel_size=small_kernel,
+            sigma=small_sigma,
+        )
+        self.proto_coarse = FixedDepthwisePrototype(
+            channels=c_skip,
+            kernel_size=large_kernel,
+            sigma=large_sigma,
+        )
+        self.proto_residual = LearnableResidualPrototype(
+            channels=c_skip,
+            kernel_size=adapt_kernel,
+            use_gn=use_gn,
+        )
+
+        self.beta_adapt = nn.Parameter(torch.full((1, 1, 1, 1), beta_adapt_init))
+
+    def forward(self, skip: torch.Tensor):
+        low_base = 0.5 * (self.proto_fine(skip) + self.proto_coarse(skip))
+        beta = self.beta_adapt.clamp(0.0, 0.20)
+        low = low_base + beta * torch.tanh(self.proto_residual(skip))
+        high = skip - low
+
+        aux = {
+            "low_base": low_base,
+            "low": low,
+            "high": high,
+        }
+        return low, high, aux
+
+
+class CompressionAwareRouterLite(nn.Module):
+    """
+    Compressed route space decides spatial topology.
+    Full-channel pooled descriptors calibrate routing reliability.
+    """
+    def __init__(
+        self,
+        c_skip: int,
+        gate_ch: int,
+        cal_ratio: int = 16,
+        cal_cap: int = 64,
+        use_gn: bool = False,
+        smooth_kernel: int = 3,
+    ):
+        super().__init__()
+
+        def norm_layer(ch: int):
+            if use_gn:
+                g = min(8, ch)
+                while ch % g != 0 and g > 1:
+                    g -= 1
+                return nn.GroupNorm(g, ch)
+            return nn.Identity()
+
+        bias_flag = not use_gn
+        cal_ch = min(max(c_skip // cal_ratio, 16), cal_cap)
+
+        self.spatial_trunk = nn.Sequential(
+            DepthwiseSeparableConv(gate_ch + 2, gate_ch, kernel_size=3, padding=1, bias=bias_flag),
+            norm_layer(gate_ch),
+            nn.SiLU(inplace=True),
+            DepthwiseSeparableConv(gate_ch, gate_ch, kernel_size=3, padding=1, bias=bias_flag),
+            norm_layer(gate_ch),
+            nn.SiLU(inplace=True),
+        )
+        self.route_head = nn.Conv2d(gate_ch, 1, kernel_size=3, padding=1, bias=True)
+        self.conf_head = nn.Conv2d(gate_ch, 1, kernel_size=3, padding=1, bias=True)
+        self.smoother = FixedMapSmoother(1, kernel_size=smooth_kernel)
+
+        self.channel_calibrator = nn.Sequential(
+            nn.Conv2d(c_skip * 5, cal_ch, kernel_size=1, bias=True),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(cal_ch, cal_ch, kernel_size=1, bias=True),
+            nn.SiLU(inplace=True),
+        )
+        self.channel_gate_head = nn.Conv2d(cal_ch, c_skip * 2, kernel_size=1, bias=True)
+
+    def _safe_map(self, x: torch.Tensor) -> torch.Tensor:
+        x = torch.sigmoid(x)
+        x = self.smoother(x)
+        return torch.clamp(x, 0.0, 1.0)
+
+    def forward(
+        self,
+        route_feat: torch.Tensor,
+        skip: torch.Tensor,
+        dec_proj: torch.Tensor,
+        low: torch.Tensor,
+        high: torch.Tensor,
+    ):
+        low_summary = low.abs().mean(dim=1, keepdim=True)
+        high_summary = high.abs().mean(dim=1, keepdim=True)
+
+        spatial_in = torch.cat([route_feat, low_summary, high_summary], dim=1)
+        spatial_feat = self.spatial_trunk(spatial_in)
+
+        route_spatial = self._safe_map(self.route_head(spatial_feat))   # [B,1,H,W]
+        conf_spatial = self._safe_map(self.conf_head(spatial_feat))     # [B,1,H,W]
+
+        diff = skip - dec_proj
+        pooled = torch.cat([
+            F.adaptive_avg_pool2d(skip, 1),
+            F.adaptive_avg_pool2d(dec_proj, 1),
+            F.adaptive_avg_pool2d(diff, 1),
+            F.adaptive_avg_pool2d(low, 1),
+            F.adaptive_avg_pool2d(high, 1),
+        ], dim=1)
+
+        cal_feat = self.channel_calibrator(pooled)
+        g_route, g_conf = torch.chunk(self.channel_gate_head(cal_feat), 2, dim=1)
+
+        g_route = torch.sigmoid(g_route)
+        g_conf = torch.sigmoid(g_conf)
+
+        a_high = route_spatial * g_route
+        a_low = 1.0 - a_high
+        conf = conf_spatial * g_conf
+
+        aux = {
+            "route_spatial": route_spatial,
+            "conf_spatial": conf_spatial,
+            "g_route": g_route,
+            "g_conf": g_conf,
+            "spatial_feat": spatial_feat,
+            "cal_feat": cal_feat,
+            "a_low": a_low,
+            "a_high": a_high,
+            "conf": conf,
+        }
+        return a_low, a_high, conf, aux
+
+
+class LearnableComponentMixerLite(nn.Module):
+    """
+    Lightweight learned mixer over low/high latent components.
+
+    Instead of hard-coding "subtract low, preserve high",
+    let the network learn how much low/high should contribute
+    under current skip-dec context.
+    """
+    def __init__(
+        self,
+        c_skip: int,
+        gate_ch: int,
+        mix_ratio: int = 8,
+        mix_cap: int = 64,
+        use_gn: bool = False,
+        use_route_as_bias: bool = True,
+    ):
+        super().__init__()
+        self.use_route_as_bias = use_route_as_bias
+
+        def norm_layer(ch: int):
+            if use_gn:
+                g = min(8, ch)
+                while ch % g != 0 and g > 1:
+                    g -= 1
+                return nn.GroupNorm(g, ch)
+            return nn.Identity()
+
+        bias_flag = not use_gn
+        mix_ch = min(max(c_skip // mix_ratio, 16), mix_cap)
+
+        # input: skip, dec_proj, low, high, route_feat -> 4C + gate_ch
+        in_ch = c_skip * 4 + gate_ch
+
+        self.in_proj = nn.Sequential(
+            nn.Conv2d(in_ch, mix_ch, kernel_size=1, bias=bias_flag),
+            norm_layer(mix_ch),
+            nn.SiLU(inplace=True),
+        )
+
+        self.mix_block = nn.Sequential(
+            DepthwiseSeparableConv(mix_ch, mix_ch, kernel_size=3, padding=1, bias=bias_flag),
+            norm_layer(mix_ch),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(mix_ch, mix_ch, kernel_size=1, bias=bias_flag),
+            norm_layer(mix_ch),
+            nn.SiLU(inplace=True),
+        )
+
+        # output 2C: m_low, m_high
+        self.out_head = nn.Conv2d(mix_ch, c_skip * 2, kernel_size=1, bias=True)
+
+        # zero init: start from near-zero correction for stable warmup
+        nn.init.zeros_(self.out_head.weight)
+        nn.init.zeros_(self.out_head.bias)
+
+    def forward(
+        self,
+        skip: torch.Tensor,
+        dec_proj: torch.Tensor,
+        low: torch.Tensor,
+        high: torch.Tensor,
+        route_feat: torch.Tensor,
+        a_low: torch.Tensor = None,
+        a_high: torch.Tensor = None,
+    ):
+        x = torch.cat([skip, dec_proj, low, high, route_feat], dim=1)
+        feat = self.mix_block(self.in_proj(x))
+        m_low, m_high = torch.chunk(self.out_head(feat), 2, dim=1)
+
+        # bounded learned mixing weights
+        m_low = torch.tanh(m_low)
+        m_high = torch.tanh(m_high)
+
+        # optionally use route maps as soft bias rather than hard rule
+        if self.use_route_as_bias and (a_low is not None) and (a_high is not None):
+            # route only biases the learned mixing, does not dominate semantics
+            m_low = m_low * (0.5 + 0.5 * a_low)
+            m_high = m_high * (0.5 + 0.5 * a_high)
+
+        delta = m_low * low + m_high * high
+
+        aux = {
+            "mix_feat": feat,
+            "m_low": m_low,
+            "m_high": m_high,
+            "delta_raw": delta,
+        }
+        return delta, aux
+
+
+class ConfidenceBoundedMixerRefinerLite(nn.Module):
+    """
+    Confidence-bounded learned refinement.
+
+    Main idea:
+    - low/high are candidate latent components
+    - a lightweight mixer learns how to combine them
+    - confidence only controls whether the correction should be trusted
+    """
+    def __init__(
+        self,
+        c_skip: int,
+        gate_ch: int,
+        alpha_init: float = 0.08,
+        mix_ratio: int = 8,
+        mix_cap: int = 64,
+        use_gn: bool = False,
+        use_soft_clamp: bool = True,
+        use_route_as_bias: bool = True,
+    ):
+        super().__init__()
+        self.use_soft_clamp = use_soft_clamp
+
+        self.alpha = nn.Parameter(torch.full((1, c_skip, 1, 1), alpha_init))
+
+        self.mixer = LearnableComponentMixerLite(
+            c_skip=c_skip,
+            gate_ch=gate_ch,
+            mix_ratio=mix_ratio,
+            mix_cap=mix_cap,
+            use_gn=use_gn,
+            use_route_as_bias=use_route_as_bias,
+        )
+
+    def _soft_clamp_residual(self, delta: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
+        limit = ref.abs().mean(dim=1, keepdim=True) + 1e-4
+        return limit * torch.tanh(delta / limit)
+
+    def forward(
+        self,
+        skip: torch.Tensor,
+        dec_proj: torch.Tensor,
+        low: torch.Tensor,
+        high: torch.Tensor,
+        route_feat: torch.Tensor,
+        a_low: torch.Tensor,
+        a_high: torch.Tensor,
+        conf: torch.Tensor,
+    ):
+        alpha = torch.clamp(self.alpha, min=0.0, max=0.25)
+
+        delta_raw, mix_aux = self.mixer(
+            skip=skip,
+            dec_proj=dec_proj,
+            low=low,
+            high=high,
+            route_feat=route_feat,
+            a_low=a_low,
+            a_high=a_high,
+        )
+
+        delta = conf * delta_raw
+
+        if self.use_soft_clamp:
+            delta = self._soft_clamp_residual(delta, skip)
+
+        skip_hat = skip + alpha * delta
+
+        aux = {
+            "delta_raw": delta_raw,
+            "delta": delta,
+            "m_low": mix_aux["m_low"],
+            "m_high": mix_aux["m_high"],
+            "mix_feat": mix_aux["mix_feat"],
+        }
+        return skip_hat, aux
+
+
+class DemoProLFSRBlock_V4Lite(nn.Module):
+    """
+    DemoProLFSRBlock_V4Lite
+    ----------------------
+    Learnable component-mixing skip routing block.
+
+    Key upgrade over V3:
+    - V3 used a fixed semantic:
+        "suppress low, preserve high"
+    - V4Lite changes this to:
+        "low/high are latent components; their usage is learned from context"
+
+    Design:
+    1) stable decomposition
+       low/high split gives interpretable latent components
+    2) compression-aware routing
+       route/conf still provide spatial and channel-wise reliability priors
+    3) learned component mixing
+       a lightweight mixer learns how low/high should be recombined for this task
+    """
+
+    def __init__(
+        self,
+        c_skip: int,
+        c_dec: int,
+        use_gn: bool = False,
+        alpha_init: float = 0.08,
+        beta_adapt_init: float = 0.08,
+        small_kernel: int = 3,
+        small_sigma: float = 0.8,
+        large_kernel: int = 5,
+        large_sigma: float = 1.2,
+        adapt_kernel: int = 3,
+        proj_ratio: int = 8,
+        bottleneck_cap: int = 64,
+        gate_cap: int = 64,
+        cal_ratio: int = 16,
+        cal_cap: int = 64,
+        mix_ratio: int = 8,
+        mix_cap: int = 64,
+        router_smooth_kernel: int = 3,
+        use_soft_clamp: bool = True,
+        use_route_as_bias: bool = True,
+    ):
+        super().__init__()
+
+        proj_ch = min(max(c_skip // proj_ratio, 16), bottleneck_cap)
+        gate_ch = min(max(c_skip // proj_ratio, 16), gate_cap)
+
+        def norm_layer(ch: int):
+            if use_gn:
+                g = min(8, ch)
+                while ch % g != 0 and g > 1:
+                    g -= 1
+                return nn.GroupNorm(g, ch)
+            return nn.Identity()
+
+        bias_flag = not use_gn
+        self.use_dec_proj = (c_dec != c_skip)
+        self.gate_ch = gate_ch
+
+        if c_dec == c_skip:
+            self.dec_proj = nn.Identity()
+        else:
+            self.dec_proj = nn.Sequential(
+                nn.Conv2d(c_dec, c_skip, kernel_size=1, bias=bias_flag),
+                norm_layer(c_skip)
+            )
+
+        self.skip_reduce = nn.Sequential(
+            nn.Conv2d(c_skip, proj_ch, kernel_size=1, bias=bias_flag),
+            norm_layer(proj_ch),
+            nn.SiLU(inplace=True)
+        )
+        self.dec_reduce = nn.Sequential(
+            nn.Conv2d(c_skip, proj_ch, kernel_size=1, bias=bias_flag),
+            norm_layer(proj_ch),
+            nn.SiLU(inplace=True)
+        )
+        self.diff_reduce = nn.Sequential(
+            nn.Conv2d(c_skip, proj_ch, kernel_size=1, bias=bias_flag),
+            norm_layer(proj_ch),
+            nn.SiLU(inplace=True)
+        )
+
+        joint_in_ch = proj_ch * 3
+        self.context_encoder = nn.Sequential(
+            DepthwiseSeparableConv(joint_in_ch, gate_ch, kernel_size=3, padding=1, bias=bias_flag),
+            norm_layer(gate_ch),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(gate_ch, gate_ch, kernel_size=1, bias=bias_flag),
+            norm_layer(gate_ch),
+            nn.SiLU(inplace=True),
+            DepthwiseSeparableConv(gate_ch, gate_ch, kernel_size=3, padding=1, bias=bias_flag),
+            norm_layer(gate_ch),
+            nn.SiLU(inplace=True),
+        )
+
+        self.decomposer = StableLatentDecomposer(
+            c_skip=c_skip,
+            use_gn=use_gn,
+            small_kernel=small_kernel,
+            small_sigma=small_sigma,
+            large_kernel=large_kernel,
+            large_sigma=large_sigma,
+            adapt_kernel=adapt_kernel,
+            beta_adapt_init=beta_adapt_init,
+        )
+
+        self.router = CompressionAwareRouterLite(
+            c_skip=c_skip,
+            gate_ch=gate_ch,
+            cal_ratio=cal_ratio,
+            cal_cap=cal_cap,
+            use_gn=use_gn,
+            smooth_kernel=router_smooth_kernel,
+        )
+
+        self.refiner = ConfidenceBoundedMixerRefinerLite(
+            c_skip=c_skip,
+            gate_ch=gate_ch,
+            alpha_init=alpha_init,
+            mix_ratio=mix_ratio,
+            mix_cap=mix_cap,
+            use_gn=use_gn,
+            use_soft_clamp=use_soft_clamp,
+            use_route_as_bias=use_route_as_bias,
+        )
+
+    def forward(self, skip: torch.Tensor, dec: torch.Tensor):
+        dec_proj = self.dec_proj(dec)
+
+        skip_r = self.skip_reduce(skip)
+        dec_r = self.dec_reduce(dec_proj)
+        diff_r = self.diff_reduce(skip - dec_proj)
+
+        route_feat = self.context_encoder(torch.cat([skip_r, dec_r, diff_r], dim=1))
+
+        low, high, decomp_aux = self.decomposer(skip)
+
+        a_low, a_high, conf, router_aux = self.router(
+            route_feat=route_feat,
+            skip=skip,
+            dec_proj=dec_proj,
+            low=low,
+            high=high,
+        )
+
+        skip_hat, ref_aux = self.refiner(
+            skip=skip,
+            dec_proj=dec_proj,
+            low=low,
+            high=high,
+            route_feat=route_feat,
+            a_low=a_low,
+            a_high=a_high,
+            conf=conf,
+        )
+
+        aux = {
+            "route_feat": route_feat,
+            "low_base": decomp_aux["low_base"],
+            "low": decomp_aux["low"],
+            "high": decomp_aux["high"],
+            "route_spatial": router_aux["route_spatial"],
+            "conf_spatial": router_aux["conf_spatial"],
+            "g_route": router_aux["g_route"],
+            "g_conf": router_aux["g_conf"],
+            "a_low": router_aux["a_low"],
+            "a_high": router_aux["a_high"],
+            "conf": router_aux["conf"],
+            "spatial_feat": router_aux["spatial_feat"],
+            "cal_feat": router_aux["cal_feat"],
+            "m_low": ref_aux["m_low"],
+            "m_high": ref_aux["m_high"],
+            "delta_raw": ref_aux["delta_raw"],
+            "delta": ref_aux["delta"],
+            "mix_feat": ref_aux["mix_feat"],
+            "use_dec_proj": self.use_dec_proj,
+        }
+        return skip_hat, aux
